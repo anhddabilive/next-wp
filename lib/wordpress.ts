@@ -26,7 +26,8 @@ class WordPressAPIError extends Error {
   constructor(
     message: string,
     public status: number,
-    public endpoint: string
+    public endpoint: string,
+    public body?: string
   ) {
     super(message);
     this.name = "WordPressAPIError";
@@ -44,8 +45,19 @@ export interface WordPressResponse<T> {
   headers: WordPressPaginationHeaders;
 }
 
-const USER_AGENT = "Next.js WordPress Client";
+const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const CACHE_TTL = 3600; // 1 hour
+
+// Headers để bypass WAF/openresty blocking
+function getWordPressHeaders(baseUrl: string): HeadersInit {
+  return {
+    "User-Agent": USER_AGENT,
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": baseUrl,
+    "Origin": baseUrl,
+  };
+}
 
 // Core fetch - throws on error (for functions that require data)
 async function wordpressFetch<T>(
@@ -59,20 +71,52 @@ async function wordpressFetch<T>(
 
   const url = `${baseUrl}${path}${query ? `?${querystring.stringify(query)}` : ""}`;
 
-  const response = await fetch(url, {
-    headers: { "User-Agent": USER_AGENT },
-    next: { tags, revalidate: CACHE_TTL },
-  });
+  try {
+    const response = await fetch(url, {
+      headers: getWordPressHeaders(baseUrl),
+      next: { tags, revalidate: CACHE_TTL },
+    });
 
-  if (!response.ok) {
-    throw new WordPressAPIError(
-      `WordPress API request failed: ${response.statusText}`,
-      response.status,
-      url
-    );
+    if (!response.ok) {
+      // Thử đọc response body để log thêm thông tin
+      let errorBody = "";
+      try {
+        errorBody = await response.text();
+      } catch {
+        // Ignore nếu không đọc được body
+      }
+
+      const error = new WordPressAPIError(
+        `WordPress API request failed: ${response.statusText}`,
+        response.status,
+        url,
+        errorBody
+      );
+
+      // Log chi tiết lỗi
+      console.error(`WordPress API error for ${path}`, {
+        url,
+        status: response.status,
+        statusText: response.statusText,
+        headers: Object.fromEntries(response.headers.entries()),
+        body: errorBody.substring(0, 500), // Giới hạn 500 ký tự
+      });
+
+      throw error;
+    }
+
+    return response.json();
+  } catch (error) {
+    // Nếu không phải WordPressAPIError, log thêm thông tin
+    if (!(error instanceof WordPressAPIError)) {
+      console.error(`WordPress fetch error for ${path}`, {
+        url,
+        error: error instanceof Error ? error.message : String(error),
+        stack: error instanceof Error ? error.stack : undefined,
+      });
+    }
+    throw error;
   }
-
-  return response.json();
 }
 
 // Graceful fetch - returns fallback when WordPress unavailable or on error
@@ -84,10 +128,32 @@ async function wordpressFetchGraceful<T>(
 ): Promise<T> {
   if (!isConfigured) return fallback;
 
+  const url = `${baseUrl}${path}${query ? `?${querystring.stringify(query)}` : ""}`;
+
   try {
     return await wordpressFetch<T>(path, query, tags);
-  } catch {
-    console.warn(`WordPress fetch failed for ${path}`);
+  } catch (error) {
+    // Log chi tiết lỗi để debug
+    if (error instanceof WordPressAPIError) {
+      console.warn(`WordPress fetch failed for ${path}`, {
+        url,
+        status: error.status,
+        statusText: error.message,
+        endpoint: error.endpoint,
+        body: error.body ? error.body.substring(0, 500) : undefined,
+      });
+    } else if (error instanceof Error) {
+      console.warn(`WordPress fetch failed for ${path}`, {
+        url,
+        error: error.message,
+        stack: error.stack,
+      });
+    } else {
+      console.warn(`WordPress fetch failed for ${path}`, {
+        url,
+        error: String(error),
+      });
+    }
     return fallback;
   }
 }
@@ -104,26 +170,58 @@ async function wordpressFetchPaginated<T>(
 
   const url = `${baseUrl}${path}${query ? `?${querystring.stringify(query)}` : ""}`;
 
-  const response = await fetch(url, {
-    headers: { "User-Agent": USER_AGENT },
-    next: { tags, revalidate: CACHE_TTL },
-  });
+  try {
+    const response = await fetch(url, {
+      headers: getWordPressHeaders(baseUrl),
+      next: { tags, revalidate: CACHE_TTL },
+    });
 
-  if (!response.ok) {
-    throw new WordPressAPIError(
-      `WordPress API request failed: ${response.statusText}`,
-      response.status,
-      url
-    );
+    if (!response.ok) {
+      // Thử đọc response body để log thêm thông tin
+      let errorBody = "";
+      try {
+        errorBody = await response.text();
+      } catch {
+        // Ignore nếu không đọc được body
+      }
+
+      const error = new WordPressAPIError(
+        `WordPress API request failed: ${response.statusText}`,
+        response.status,
+        url,
+        errorBody
+      );
+
+      // Log chi tiết lỗi
+      console.error(`WordPress API paginated error for ${path}`, {
+        url,
+        status: response.status,
+        statusText: response.statusText,
+        headers: Object.fromEntries(response.headers.entries()),
+        body: errorBody.substring(0, 500), // Giới hạn 500 ký tự
+      });
+
+      throw error;
+    }
+
+    return {
+      data: await response.json(),
+      headers: {
+        total: parseInt(response.headers.get("X-WP-Total") || "0", 10),
+        totalPages: parseInt(response.headers.get("X-WP-TotalPages") || "0", 10),
+      },
+    };
+  } catch (error) {
+    // Nếu không phải WordPressAPIError, log thêm thông tin
+    if (!(error instanceof WordPressAPIError)) {
+      console.error(`WordPress paginated fetch error for ${path}`, {
+        url,
+        error: error instanceof Error ? error.message : String(error),
+        stack: error instanceof Error ? error.stack : undefined,
+      });
+    }
+    throw error;
   }
-
-  return {
-    data: await response.json(),
-    headers: {
-      total: parseInt(response.headers.get("X-WP-Total") || "0", 10),
-      totalPages: parseInt(response.headers.get("X-WP-TotalPages") || "0", 10),
-    },
-  };
 }
 
 // Graceful paginated fetch - returns empty response when unavailable
@@ -139,10 +237,32 @@ async function wordpressFetchPaginatedGraceful<T>(
 
   if (!isConfigured) return emptyResponse;
 
+  const url = `${baseUrl}${path}${query ? `?${querystring.stringify(query)}` : ""}`;
+
   try {
     return await wordpressFetchPaginated<T[]>(path, query, tags);
-  } catch {
-    console.warn(`WordPress paginated fetch failed for ${path}`);
+  } catch (error) {
+    // Log chi tiết lỗi để debug
+    if (error instanceof WordPressAPIError) {
+      console.warn(`WordPress paginated fetch failed for ${path}`, {
+        url,
+        status: error.status,
+        statusText: error.message,
+        endpoint: error.endpoint,
+        body: error.body ? error.body.substring(0, 500) : undefined,
+      });
+    } else if (error instanceof Error) {
+      console.warn(`WordPress paginated fetch failed for ${path}`, {
+        url,
+        error: error.message,
+        stack: error.stack,
+      });
+    } else {
+      console.warn(`WordPress paginated fetch failed for ${path}`, {
+        url,
+        error: String(error),
+      });
+    }
     return emptyResponse;
   }
 }
